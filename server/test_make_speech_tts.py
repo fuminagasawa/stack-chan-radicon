@@ -45,8 +45,8 @@ if __name__ == "__main__":
     stackchan_port = 12345
     host_port = 8080
 
-    voicevox_host = "localhost:50021"
-    #voicevox_host = "hydrogen.srmt.nitech.ac.jp:50021"
+    #voicevox_host = "localhost:50021"
+    voicevox_host = "hydrogen.srmt.nitech.ac.jp:50021"
 
     # 読み上げたいテキスト
     text = "ほげほげふがふが"

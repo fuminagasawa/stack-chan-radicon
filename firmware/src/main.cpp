@@ -238,119 +238,183 @@ void play_wav(std::string filename, bool wait_for_end = true) {
 }
 
 #define AUDIO_STREAM_RECV_PORT 4423
-#define AUDIO_STREAM_HOST_PORT 4423
 
-void play_stream(std::string stream_url,std::string streaming_host, int recv_port = AUDIO_STREAM_RECV_PORT, int timeout_ms=500, unsigned int buffering_time_ms = 10) {
+// ---------------------------------------------
+// UDPストリーミング再生
+//  サーバから届くパケット: [seq: uint32 LE][PCM 16bit signed]  終端は "[EOS]"
+//  受信したパケットをリングバッファに溜め、M5.Speakerのチャンネル0のキュー(最大2個)に
+//  空きがあるときだけ playRaw で投入する（playRawはキュー満杯だとブロックするため）。
+#define STREAM_RING_SLOTS     32     // リングバッファのスロット数（1スロット=1パケット）
+#define STREAM_SLOT_BYTES     1460   // 1スロットの最大バイト数（UDPペイロード上限程度）
+#define STREAM_PREBUFFER      6      // 再生開始前に溜めるパケット数（ジッタ吸収）
+#define STREAM_SPK_CHANNEL    0      // 使用するスピーカーチャンネル（順序保証のため固定）
 
+// JSON文字列から "key": 数値 を取り出す簡易関数（見つからなければdefault_value）
+static int json_get_int(const String& json, const char* key, int default_value) {
+    String k = String("\"") + key + "\"";
+    int p = json.indexOf(k);
+    if (p < 0) return default_value;
+    p = json.indexOf(':', p + k.length());
+    if (p < 0) return default_value;
+    return json.substring(p + 1).toInt();
+}
 
-    M5.Log.printf("play_stream is not implemented yet.\n");
-    return;
+void play_stream(std::string stream_url, std::string streaming_host, int recv_port = AUDIO_STREAM_RECV_PORT,
+                 int first_packet_timeout_ms = 2000, int timeout_ms = 500) {
 
-    // 受信用UDPポートを開く
+    // リングバッファ確保（スタックに置くと溢れるのでヒープへ）
+    static int16_t* ring = nullptr;
+    static size_t   ring_len[STREAM_RING_SLOTS];
+    if (ring == nullptr) {
+        ring = (int16_t*)malloc(STREAM_RING_SLOTS * STREAM_SLOT_BYTES);
+        if (ring == nullptr) {
+            M5.Log.printf("play_stream: failed to allocate ring buffer\n");
+            return;
+        }
+    }
+    auto slot_ptr = [](int i) -> int16_t* { return ring + (size_t)i * (STREAM_SLOT_BYTES / 2); };
+
+    // 1. 受信ポートは「リクエスト前」に開く（最初のパケットを取りこぼさないため）
     WiFiUDP stream_recv_udp;
     stream_recv_udp.begin(recv_port);
-
     M5.Log.printf("UDP port %d opened for receiving audio stream.\n", recv_port);
 
+    // 2. ストリーム開始リクエスト。レスポンスでPCMフォーマットを受け取る
+    std::string url = stream_url;
+    url += (url.find('?') == std::string::npos) ? "?" : "&";
+    url += "recv_port=" + std::to_string(recv_port);
 
-    //stream_recv_udp.stop();
-    //return; 
-
-    // ストリームサーバへのリクエストを送る
     HTTPClient http;
-    http.begin(stream_url.c_str());
-    //int httpCode = http.POST("{"+formatString("\"recv_port\": %d, \"buffersize\": %d", recv_port, buffering_time_ms)+"}");
-    int httpCode = http.POST("{\"recv_port\": 4423}");
+    http.begin(url.c_str());
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(String("{\"recv_port\": ") + recv_port + "}");
     if (httpCode != HTTP_CODE_OK) {
         M5.Log.printf("HTTP POST failed with code: %d\n", httpCode);
         http.end();
+        stream_recv_udp.stop();
+        return;
+    }
+    String resp = http.getString();
+    http.end();
+
+    int sample_rate = json_get_int(resp, "sample_rate", 24000);
+    int bits        = json_get_int(resp, "bits", 16);
+    int channels    = json_get_int(resp, "channels", 1);
+    M5.Log.printf("Stream format: %d Hz, %d bit, %d ch\n", sample_rate, bits, channels);
+    if (bits != 16) {
+        M5.Log.printf("play_stream: only 16bit PCM is supported\n");
+        stream_recv_udp.stop();
         return;
     }
 
-
-
-
-
-
-    
-
-    // 最後にデータを受信した時間
-    int last_receive_time_ms = millis();
-    bool stream_ended = false; // ストリームが終了したかどうかのフラグ
-
-    // スピーカーをセットアップ
+    // 3. スピーカー準備
     auto config = M5.Speaker.config();
-    config.sample_rate = 44100;
+    config.sample_rate = 48000;               // 出力側のレート（入力はplayRawで指定したレートからリサンプルされる）
     M5.Speaker.config(config);
-    M5.Speaker.setVolume(255);
     M5.Speaker.begin();
+    M5.Speaker.setVolume(200);
+    M5.Speaker.stop(STREAM_SPK_CHANNEL);
 
-    // ダブルバッファリングのためのバッファ
-    //const int buffer_size = 512; // バッファサイズは適宜調整してください
-    //uint8_t buf1[buffer_size];
-    //uint8_t buf2[buffer_size];
-    //char playing_buf1 = false; // どちらのバッファを再生しているかのフラグ
-    //bool bufferd_buf1 = false; // buf1にデータが入っているかどうかのフラグ
-    //bool bufferd_buf2 = false; // buf2にデータが入っているかどうかのフラグ
+    // リングバッファの状態
+    int head = 0;        // 次に受信データを書き込むスロット
+    int tail = 0;        // 次にスピーカーへ投入するスロット
+    int queued = 0;      // 受信済み・未投入のスロット数
+    int submitted[2];    // スピーカーに投入済みで再生中/待機中のスロット（古い順）
+    int n_submitted = 0;
+    bool started = false;
+    bool stream_ended = false;
+    uint32_t expected_seq = 0;
+    uint32_t lost = 0, dropped = 0, received = 0;
+    uint32_t last_receive_ms = millis();
+    bool got_first = false;
 
     M5.Log.printf("Start receiving audio stream.\n");
 
-    // ストリームバッファリング
-    const int buffer_size = 1024; // バッファサイズは適宜調整. 再生が終わるまでのデータを十分ためて置けるものが良い。とりあえず200KBにしている。
-    uint8_t buf_streaming[buffer_size];
-    
-    
-    // End-of-streamを検知するか、タイムアウトするまで、ストリームを受信して、受信したデータを再生する 
-    while( !stream_ended){
+    while (true) {
 
-        // タイムアウトの判定
-        int time_since_last_receive = millis() - last_receive_time_ms;
-        M5.Log.printf("Time since last receive: %d ms\n", time_since_last_receive);
-        if ( time_since_last_receive > timeout_ms) {
-            M5.Log.printf("Stream receive timeout\n");
-            break;
+        // --- スピーカーが再生し終えたスロットを解放 ---
+        size_t in_spk = M5.Speaker.isPlaying(STREAM_SPK_CHANNEL); // 0,1,2
+        while (n_submitted > (int)in_spk) {
+            submitted[0] = submitted[1];
+            n_submitted--;
         }
 
-        // ストリームからデータを受信して、バッファの後ろに書き込む 
-        int packetSize = stream_recv_udp.parsePacket();
-        if (packetSize) {
+        // --- UDP受信（溜まっている分を全部読む） ---
+        int packetSize;
+        while ((packetSize = stream_recv_udp.parsePacket()) > 0) {
+            last_receive_ms = millis();
+            got_first = true;
 
-            last_receive_time_ms = millis(); // データを受信した時間を更新する
-
-            //M5.Log.printf("Received stream packet: %d bytes\n", packetSize);
-
-            int len = stream_recv_udp.read(buf_streaming, buffer_size); // バッファの空きサイズに合わせてデータを受信する
-            if (len > 0) {
-
-                // [EOS]だったらループを抜ける
-                if (len == 3 && buf_streaming[0] == 'E' && buf_streaming[1] == 'O' && buf_streaming[2] == 'S') {
-                    M5.Log.printf("End of stream detected\n");
+            if (packetSize == 5) {
+                char eos[6] = {0};
+                stream_recv_udp.read((uint8_t*)eos, 5);
+                if (strcmp(eos, "[EOS]") == 0) {
                     stream_ended = true;
-                    break;
                 }
-
-
-                M5.Log.printf("Received stream packet: %d bytes\n", len);
-                //buf_writing_pos += len; // 書き込んだ分だけ書き込み位置を進める
-                // 受信データを再生する
-                M5.Speaker.playRaw(buf_streaming, buffer_size, config.sample_rate, false); // バッファの先頭から書き込み位置までのデータを再生する
-                
-                // 次のセグメントをリクエストする
-                //stream_recv_udp.sendTo( streaming_host, AUDIO_STREAM_HOST_PORT, "NEXT"); // ここでサーバのIPアドレスとポート番号を指定して、次のセグメントのリクエストを送る。サーバはこのリクエストを受け取ったら、次のセグメントを送る。
-
-                // 現在の再生が終わるまで待機する
-                while (M5.Speaker.isPlaying()) { vTaskDelay(1); }
-
-                    
-
-                // バッファの先頭から書き込み位置までのデータを再生した後、バッファの内容を先頭から書き込み位置までシフトする
-                //int remaining_data_size = buf_writing_pos - buf_streaming; // バッファの先頭から書き込み位置までのデータサイズ
-                //memmove(buf_streaming, buf_writing_pos, remaining_data_size); // バッファの内容を先頭から書き込み位置までシフトする
-                //buf_writing_pos = buf_streaming + remaining_data_size; // 書き込み位置をシフトした分だけ前に移動する
+                continue;
             }
+            if (packetSize <= 4) { stream_recv_udp.flush(); continue; }
+
+            uint32_t seq = 0;
+            stream_recv_udp.read((uint8_t*)&seq, 4);
+            int payload = packetSize - 4;
+            if (payload > STREAM_SLOT_BYTES) payload = STREAM_SLOT_BYTES;
+
+            // 書き込み先スロットが空いているか（未投入分 + スピーカー使用中分 < 全スロット）
+            if (queued + n_submitted >= STREAM_RING_SLOTS) {
+                dropped++;
+                stream_recv_udp.flush();
+                continue;
+            }
+            if (seq != expected_seq) {
+                if (seq > expected_seq) lost += seq - expected_seq;
+            }
+            expected_seq = seq + 1;
+
+            int len = stream_recv_udp.read((uint8_t*)slot_ptr(head), payload);
+            if (len <= 0) continue;
+            ring_len[head] = len & ~1;  // 16bitなので偶数に揃える
+            head = (head + 1) % STREAM_RING_SLOTS;
+            queued++;
+            received++;
         }
+
+        // --- プリバッファが溜まったら再生開始 ---
+        if (!started && (queued >= STREAM_PREBUFFER || (stream_ended && queued > 0))) {
+            started = true;
+            M5.Log.printf("Playback start (buffered %d packets)\n", queued);
+        }
+
+        // --- スピーカーのキューに空きがあれば投入（ブロックさせない） ---
+        while (started && queued > 0 && n_submitted < 2 &&
+               M5.Speaker.isPlaying(STREAM_SPK_CHANNEL) < 2) {
+            size_t samples = ring_len[tail] / 2;
+            M5.Speaker.playRaw(slot_ptr(tail), samples, sample_rate, channels == 2, 1, STREAM_SPK_CHANNEL, false);
+            submitted[n_submitted++] = tail;
+            tail = (tail + 1) % STREAM_RING_SLOTS;
+            queued--;
+        }
+
+        // --- 終了判定 ---
+        if (stream_ended && queued == 0) {
+            break;  // 残りはスピーカー側で再生される
+        }
+        uint32_t limit = got_first ? timeout_ms : first_packet_timeout_ms;
+        if (millis() - last_receive_ms > limit) {
+            M5.Log.printf("Stream receive timeout\n");
+            if (queued == 0) break;
+            stream_ended = true; // 溜まっている分は再生しきる
+            if (!started) started = true;
+        }
+
+        vTaskDelay(1);
     }
-    stream_recv_udp.stop(); // 受信用UDPポートを閉じる
+
+    // 最後のバッファの再生が終わるまで待つ（バッファを書き換えないため）
+    while (M5.Speaker.isPlaying(STREAM_SPK_CHANNEL)) { vTaskDelay(1); }
+
+    stream_recv_udp.stop();
+    M5.Log.printf("Stream end: received=%u lost=%u dropped=%u\n", received, lost, dropped);
 }
 
 

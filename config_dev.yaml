@@ -1,0 +1,16 @@
+# config_dev.yaml - 開発環境用（このままコピーして使える）
+# NPU開発時の基本設定
+
+openvino:
+  device: "NPU"
+  
+npu:
+  performance_mode: "LATENCY"  # レイテンシ優先
+  inference_precision: "FP16"  # 開発時は精度重視
+  
+model:
+  cache_dir: "./model_cache"  # コンパイル済みモデルのキャッシュ
+  
+logging:
+  level: "DEBUG"
+  output: "./logs/npu_dev.log"

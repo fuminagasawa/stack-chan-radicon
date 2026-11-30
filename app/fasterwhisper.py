@@ -5,10 +5,11 @@ import cv2
 import copy
 import threading
 import numpy as np
+import time
 
 # ------------------------------------------------
 
-model_size = "small"#"large-v3"
+model_size = "tiny"#"small"#"large-v3"
 compute_type = "int8"#_float16"  # or "int8_float16" for INT8 quantization
 whisper_device = "cpu"  # or "cpu" for CPU inference
 
@@ -77,6 +78,7 @@ def transcribe_audio(audio_segment):
         print("Audio is too short. Speak longer or record a longer segment.")
         return
 
+    print(f"Audio segment prepared for transcription: {len(wav)} samples, duration: {len(wav) / SAMPLE_RATE:.2f} seconds")
     segments, info = model.transcribe(
         wav,
         beam_size=3,
@@ -90,20 +92,8 @@ def transcribe_audio(audio_segment):
         vad_filter=False,
         condition_on_previous_text=False,
     )
+    print(f"Transcription completed. Detected language: {info.language}, probability: {info.language_probability:.3f}")
 
-    #print(f"Detected language {info.language} with probability {info.language_probability}")
-
-
-    #segments = list(segments)
-    #print(f"segments count: {len(segments)}")
-
-    #for segment in segments:
-    #    print(
-    #        f"[{segment.start:.2f} -> {segment.end:.2f}] "
-    #        f"no_speech={segment.no_speech_prob:.3f}, "
-    #        f"avg_logprob={segment.avg_logprob:.3f}, "
-    #        f"text={segment.text!r}"
-    #    )
 
     return segments, info
 
@@ -274,29 +264,6 @@ def transcribe_callback(segments, info):
         )
 
 
-def transcribe_thread(audio_device_id, sample_rate, channels, chunk_size):
-
-
-    global recording, record_frames
-
-    print("Transcription thread started.")
-
-    with sd.InputStream(device=audio_device_id, samplerate=sample_rate, channels=channels, blocksize=chunk_size, callback=audio_callback):
-        while True:
-            try:
-                audio_data = audio_queue.get(timeout=1)
-                
-                if recording:
-                    record_frames.append(audio_data)
-
-            except queue.Empty:
-                continue
-            except KeyboardInterrupt:
-                print("Transcription thread interrupted. Exiting...")
-                break
-
-
-
 
 def transcribe_thread(callback=transcribe_callback):
 
@@ -349,9 +316,11 @@ def transcribe_thread(callback=transcribe_callback):
                     segments, info = transcribe_audio(wav)
                     callback(segments, info)
 
+                if key == ord('c'):
+                    print("Clear recorded segment...")
+                    record_frames.clear()
 
                 if key == ord('r'):
-                    
                     print("switch recording mode...")
                     recording = not recording
 
