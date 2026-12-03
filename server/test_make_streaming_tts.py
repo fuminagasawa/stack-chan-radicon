@@ -4,7 +4,7 @@ import requests
 import json
 import sys
 
-from udpsender import gen_cmd_audio, send_udp_message, gen_cmd_stream
+from udpsender import gen_cmd_audio, send_udp_message, gen_cmd_stream,find_stackchan_ip
 
 
 # 音声合成を行う関数
@@ -40,7 +40,8 @@ def synthesize_voice(text, speaker=1, filename="output.wav",voicevox_host="local
 if __name__ == "__main__":
     
     
-    stackchan_ip = "192.168.137.226"
+    stackchan_ip = "192.168.137.161"
+    #stackchan_ip = find_stackchan_ip()
     stackchan_port = 12345
     host_port = 8080
 
@@ -50,6 +51,8 @@ if __name__ == "__main__":
     # 読み上げたいテキスト
     text = "ほげほげふがふが"
 
+
+    #text = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。なんでも薄暗いじめじめした所でニャーニャー泣いていた事だけは記憶している。"
 
     if 2 < len(sys.argv):
         text = sys.argv[1]

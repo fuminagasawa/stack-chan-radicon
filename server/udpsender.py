@@ -65,7 +65,7 @@ def gen_cmd_audio(target_host,file_path,port=12345):
     return f"CMD;PLAY_HTTP_AUDIO;{file_addr}"
 
 
-def gen_cmd_stream(target_host,file_path, request_port=8080, continue_port=4423):
+def gen_cmd_stream(target_host,file_path, request_port=8080, continue_port=4423, lipsync=True):
 
     self_ip = get_shared_self_ip(target_host)
 
@@ -76,7 +76,7 @@ def gen_cmd_stream(target_host,file_path, request_port=8080, continue_port=4423)
 
     file_addr = f"{self_addr}/stream_audio/{file_path}"
 
-    return f"CMD;PLAY_STREAM_AUDIO;{file_addr};{self_ip};{continue_port}"
+    return f"CMD;PLAY_STREAM_AUDIO;{file_addr};{self_ip};{continue_port};{1 if lipsync else 0}"
 
 
 

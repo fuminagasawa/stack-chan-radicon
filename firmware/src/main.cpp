@@ -249,6 +249,13 @@ void play_wav(std::string filename, bool wait_for_end = true) {
 #define STREAM_PREBUFFER      6      // 再生開始前に溜めるパケット数（ジッタ吸収）
 #define STREAM_SPK_CHANNEL    0      // 使用するスピーカーチャンネル（順序保証のため固定）
 
+// リップシンク（口パク）設定
+//  各パケットのRMS音量(0.0〜1.0, フルスケール=1.0)を口の開き具合に変換する
+#define LIPSYNC_LEVEL_MIN     0.01f  // これ以下の音量は口を閉じる（無音・ノイズ）
+#define LIPSYNC_LEVEL_MAX     0.10f  // この音量以上で口を全開にする
+#define LIPSYNC_ATTACK        0.6f   // 口を開くときの追従の速さ(0〜1, 大きいほど速い)
+#define LIPSYNC_RELEASE       0.3f   // 口を閉じるときの追従の速さ(0〜1)
+
 // JSON文字列から "key": 数値 を取り出す簡易関数（見つからなければdefault_value）
 static int json_get_int(const String& json, const char* key, int default_value) {
     String k = String("\"") + key + "\"";
@@ -260,11 +267,12 @@ static int json_get_int(const String& json, const char* key, int default_value) 
 }
 
 void play_stream(std::string stream_url, std::string streaming_host, int recv_port = AUDIO_STREAM_RECV_PORT,
-                 int first_packet_timeout_ms = 2000, int timeout_ms = 500) {
+                 int first_packet_timeout_ms = 2000, int timeout_ms = 500, bool lipsync = true) {
 
     // リングバッファ確保（スタックに置くと溢れるのでヒープへ）
     static int16_t* ring = nullptr;
     static size_t   ring_len[STREAM_RING_SLOTS];
+    static float    ring_level[STREAM_RING_SLOTS];   // 各スロットのRMS音量（リップシンク用）
     if (ring == nullptr) {
         ring = (int16_t*)malloc(STREAM_RING_SLOTS * STREAM_SLOT_BYTES);
         if (ring == nullptr) {
@@ -328,6 +336,25 @@ void play_stream(std::string stream_url, std::string streaming_host, int recv_po
     uint32_t last_receive_ms = millis();
     bool got_first = false;
 
+    // リップシンク: いまスピーカーで鳴っているスロットの音量に口の開きを追従させる
+    float mouth_ratio = 0.0f;
+    float mouth_ratio_sent = -1.0f;
+    auto update_lipsync = [&]() {
+        if (!lipsync) return;
+        float target = 0.0f;
+        if (n_submitted > 0) {   // submitted[0] が現在再生中のスロット
+            float lv = ring_level[submitted[0]];
+            target = (lv - LIPSYNC_LEVEL_MIN) / (LIPSYNC_LEVEL_MAX - LIPSYNC_LEVEL_MIN);
+            target = constrain(target, 0.0f, 1.0f);
+        }
+        float k = (target > mouth_ratio) ? LIPSYNC_ATTACK : LIPSYNC_RELEASE;
+        mouth_ratio += (target - mouth_ratio) * k;
+        if (fabsf(mouth_ratio - mouth_ratio_sent) > 0.02f) {   // 変化が小さいときは描画要求を省く
+            avatar.setMouthOpenRatio(mouth_ratio);
+            mouth_ratio_sent = mouth_ratio;
+        }
+    };
+
     M5.Log.printf("Start receiving audio stream.\n");
 
     while (true) {
@@ -338,6 +365,7 @@ void play_stream(std::string stream_url, std::string streaming_host, int recv_po
             submitted[0] = submitted[1];
             n_submitted--;
         }
+        update_lipsync();
 
         // --- UDP受信（溜まっている分を全部読む） ---
         int packetSize;
@@ -374,6 +402,14 @@ void play_stream(std::string stream_url, std::string streaming_host, int recv_po
             int len = stream_recv_udp.read((uint8_t*)slot_ptr(head), payload);
             if (len <= 0) continue;
             ring_len[head] = len & ~1;  // 16bitなので偶数に揃える
+            if (lipsync) {
+                // パケットのRMS音量を計算しておく（0.0〜1.0）
+                const int16_t* smp = slot_ptr(head);
+                size_t n = ring_len[head] / 2;
+                float acc = 0.0f;
+                for (size_t i = 0; i < n; i++) { float v = smp[i]; acc += v * v; }
+                ring_level[head] = (n > 0) ? sqrtf(acc / n) / 32768.0f : 0.0f;
+            }
             head = (head + 1) % STREAM_RING_SLOTS;
             queued++;
             received++;
@@ -411,7 +447,14 @@ void play_stream(std::string stream_url, std::string streaming_host, int recv_po
     }
 
     // 最後のバッファの再生が終わるまで待つ（バッファを書き換えないため）
-    while (M5.Speaker.isPlaying(STREAM_SPK_CHANNEL)) { vTaskDelay(1); }
+    while (size_t in_spk = M5.Speaker.isPlaying(STREAM_SPK_CHANNEL)) {
+        while (n_submitted > (int)in_spk) { submitted[0] = submitted[1]; n_submitted--; }
+        update_lipsync();
+        vTaskDelay(1);
+    }
+
+    // 再生終了: 口を閉じる
+    if (lipsync) { avatar.setMouthOpenRatio(0.0f); }
 
     stream_recv_udp.stop();
     M5.Log.printf("Stream end: received=%u lost=%u dropped=%u\n", received, lost, dropped);
@@ -615,9 +658,14 @@ void execute_udp_command(UDPCommand cmd) {
             std::string stream_url = cmd.args[0];
             std::string stream_udp_host = cmd.args[1];
             //int recv_port = std::stoi(cmd.args[1]);
-            M5.Log.printf("PLAY_STREAM_AUDIO: url=%s\n", stream_url.c_str());
+            // 4番目の引数でリップシンクを切り替え（"0"で無効、省略時は有効）
+            bool lipsync = true;
+            if (cmd.args.size() >= 4) {
+                lipsync = (cmd.args[3] != "0");
+            }
+            M5.Log.printf("PLAY_STREAM_AUDIO: url=%s lipsync=%d\n", stream_url.c_str(), lipsync);
 
-            play_stream(stream_url, stream_udp_host);
+            play_stream(stream_url, stream_udp_host, AUDIO_STREAM_RECV_PORT, 2000, 500, lipsync);
         }
 
     }else if(cmd.command_name == "EYE_AUTO"){
